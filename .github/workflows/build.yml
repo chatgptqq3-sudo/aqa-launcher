@@ -1,0 +1,347 @@
+name: Build launcher
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/ir/aqa/launcher app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'ir.aqa.launcher'
+              compileSdk 34
+              defaultConfig { applicationId 'ir.aqa.launcher'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          X
+          cat > app/src/main/res/values/strings.xml <<'X'
+          <resources><string name="app_name">Aqa Launcher</string></resources>
+          X
+          cat > app/src/main/res/xml/home.xml <<'X'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="100" />
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:name="android.software.leanback" android:required="false" />
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+            <uses-permission android:name="android.permission.INTERNET" />
+            <queries>
+              <intent><action android:name="android.media.tv.TvInputService" /></intent>
+              <intent><action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" /></intent>
+              <intent><action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" /></intent>
+            </queries>
+            <application android:label="@string/app_name" android:supportsRtl="true"
+                android:icon="@android:drawable/sym_def_app_icon" android:banner="@android:drawable/sym_def_app_icon">
+              <activity android:name=".Main" android:exported="true" android:launchMode="singleTask"
+                  android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.HOME" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                </intent-filter>
+              </activity>
+              <service android:name=".HomeKey" android:exported="true" android:label="@string/app_name"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/home" />
+              </service>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/ir/aqa/launcher/HomeKey.java <<'X'
+          package ir.aqa.launcher;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          public class HomeKey extends AccessibilityService {
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  String p = String.valueOf(e.getPackageName());
+                  if (p.equals("com.google.android.tvlauncher")
+                          || p.equals("com.google.android.apps.tv.launcherx")
+                          || p.equals("com.google.android.leanbacklauncher")) {
+                      startActivity(new Intent(this, Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  }
+              }
+              @Override public void onInterrupt() { }
+          }
+          X
+          cat > app/src/main/java/ir/aqa/launcher/Main.java <<'X'
+          package ir.aqa.launcher;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.Color;
+          import android.graphics.drawable.*;
+          import android.icu.util.ULocale;
+          import android.media.tv.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.JSONObject;
+
+          public class Main extends Activity {
+              // Weather place: change these three lines for another city
+              static final String CITY = "مشهد";
+              static final String LAT = "36.30";
+              static final String LON = "59.61";
+              static final String[] NAMES = {"حسین", "آنیسا", "جواد", "مریم"};
+              static final String[] FIRST = {"com.netflix.ninja", "com.google.android.youtube.tv",
+                      "com.plexapp.android", "org.videolan.vlc", "com.android.vending"};
+
+              private TextView weather, jalali, gregorian, stats, title;
+              private LinearLayout dock;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = column();
+                  root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                          new int[]{0xFF000000, 0xFF0C0C10, 0xFF000000}));
+                  root.setPadding(dp(40), dp(24), dp(40), dp(32));
+
+                  LinearLayout head = new LinearLayout(this);
+                  LinearLayout info = column();
+                  weather = text(12, Color.GRAY);
+                  info.addView(weather);
+
+                  LinearLayout time = new LinearLayout(this);
+                  time.setGravity(Gravity.CENTER_VERTICAL);
+                  TextClock clock = new TextClock(this);
+                  clock.setFormat12Hour("h:mm a");
+                  clock.setFormat24Hour("H:mm");
+                  clock.setTextSize(36);
+                  clock.setTextColor(Color.WHITE);
+                  time.addView(clock);
+                  LinearLayout dates = column();
+                  dates.setPadding(dp(16), 0, 0, 0);
+                  jalali = text(14, Color.LTGRAY);
+                  gregorian = text(10, Color.GRAY);
+                  dates.addView(jalali);
+                  dates.addView(gregorian);
+                  time.addView(dates);
+                  info.addView(time);
+
+                  stats = text(11, Color.GRAY);
+                  info.addView(stats);
+                  head.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+                  head.addView(pill("ورودی‌ها", v -> inputs()));
+                  head.addView(pill("Wi-Fi", v -> open(new Intent(Settings.ACTION_WIFI_SETTINGS))));
+                  head.addView(pill("تنظیمات", v -> open(new Intent(Settings.ACTION_SETTINGS))));
+                  root.addView(head);
+
+                  root.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
+                  title = text(30, Color.WHITE);
+                  title.setPadding(dp(8), 0, 0, dp(12));
+                  root.addView(title);
+
+                  dock = new LinearLayout(this);
+                  dock.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  HorizontalScrollView scroll = new HorizontalScrollView(this);
+                  scroll.setBackground(shape(0xFF111114, 18));
+                  scroll.addView(dock);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-2, -2));
+                  setContentView(root);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  Date now = new Date();
+                  jalali.setText(new android.icu.text.SimpleDateFormat("d MMMM y",
+                          new ULocale("fa_IR@calendar=persian")).format(now));
+                  gregorian.setText(new java.text.SimpleDateFormat("EEEE d MMMM", Locale.US)
+                          .format(now).toUpperCase(Locale.US));
+                  ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+                  ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(m);
+                  double free = new StatFs(getFilesDir().getPath()).getAvailableBytes() / 1e9;
+                  stats.setText(String.format(Locale.US, "Memory %d / %d MB  ·  Storage %.1f GB free",
+                          (m.totalMem - m.availMem) >> 20, m.totalMem >> 20, free));
+                  load();
+                  forecast();
+              }
+
+              @Override public void onBackPressed() { }
+
+              private void forecast() {
+                  new Thread(() -> {
+                      try {
+                          HttpURLConnection c = (HttpURLConnection) new URL(
+                                  "https://api.open-meteo.com/v1/forecast?latitude=" + LAT + "&longitude=" + LON
+                                  + "&current=temperature_2m,weather_code").openConnection();
+                          c.setConnectTimeout(8000);
+                          c.setReadTimeout(8000);
+                          StringBuilder s = new StringBuilder();
+                          try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()))) {
+                              for (String line; (line = r.readLine()) != null; ) s.append(line);
+                          }
+                          JSONObject now = new JSONObject(s.toString()).getJSONObject("current");
+                          int code = now.getInt("weather_code");
+                          String sky = code == 0 ? "صاف" : code <= 3 ? "ابری" : code <= 48 ? "مه"
+                                  : code <= 67 ? "بارانی" : code <= 77 ? "برفی" : code <= 82 ? "رگبار"
+                                  : code <= 86 ? "برفی" : "رعدوبرق";
+                          String out = CITY + "  ·  " + Math.round(now.getDouble("temperature_2m")) + "°  ·  " + sky;
+                          runOnUiThread(() -> weather.setText(out));
+                      } catch (Exception ignored) { }
+                  }).start();
+              }
+
+              private void inputs() {
+                  TvInputManager tv = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
+                  List<String> ids = new ArrayList<>();
+                  if (tv != null) {
+                      for (TvInputInfo i : tv.getTvInputList()) {
+                          if (i.getType() == TvInputInfo.TYPE_HDMI && i.getParentId() == null) ids.add(i.getId());
+                      }
+                  }
+                  Collections.sort(ids);
+                  if (ids.isEmpty()) {
+                      Toast.makeText(this, "HDMI پیدا نشد", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  SharedPreferences prefs = getSharedPreferences("inputs", MODE_PRIVATE);
+                  String[] labels = new String[ids.size()];
+                  for (int n = 0; n < labels.length; n++) {
+                      labels[n] = prefs.getString(ids.get(n), n < NAMES.length ? NAMES[n] : "HDMI " + (n + 1));
+                  }
+                  AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                          .setTitle("ورودی‌ها (برای تغییر اسم OK را نگه دار)")
+                          .setItems(labels, (x, n) -> open(new Intent(Intent.ACTION_VIEW,
+                                  TvContract.buildChannelUriForPassthroughInput(ids.get(n)))))
+                          .show();
+                  d.getListView().setOnItemLongClickListener((list, v, n, row) -> {
+                      d.dismiss();
+                      new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                              .setItems(NAMES, (x, k) -> {
+                                  prefs.edit().putString(ids.get(n), NAMES[k]).apply();
+                                  inputs();
+                              }).show();
+                      return true;
+                  });
+              }
+
+              private void load() {
+                  dock.removeAllViews();
+                  PackageManager pm = getPackageManager();
+                  Map<String, ResolveInfo> apps = new LinkedHashMap<>();
+                  for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+                      Intent q = new Intent(Intent.ACTION_MAIN).addCategory(cat);
+                      for (ResolveInfo r : pm.queryIntentActivities(q, 0)) {
+                          String p = r.activityInfo.packageName;
+                          if (!p.equals(getPackageName()) && !apps.containsKey(p)) apps.put(p, r);
+                      }
+                  }
+                  for (String p : FIRST) {
+                      ResolveInfo r = apps.remove(p);
+                      if (r != null) add(pm, r);
+                  }
+                  for (ResolveInfo r : apps.values()) add(pm, r);
+                  if (dock.getChildCount() > 0) dock.getChildAt(0).requestFocus();
+              }
+
+              private void add(PackageManager pm, ResolveInfo r) {
+                  Drawable art = r.activityInfo.loadBanner(pm);
+                  if (art == null) art = r.loadIcon(pm);
+                  CharSequence name = r.loadLabel(pm);
+                  Intent start = new Intent(Intent.ACTION_MAIN)
+                          .setClassName(r.activityInfo.packageName, r.activityInfo.name)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  ImageView tile = new ImageView(this);
+                  tile.setImageDrawable(art);
+                  tile.setPadding(dp(4), dp(4), dp(4), dp(4));
+                  tile.setFocusable(true);
+                  tile.setClickable(true);
+                  tile.setContentDescription(name);
+                  tile.setBackground(box(false));
+                  tile.setOnFocusChangeListener((v, f) -> {
+                      v.setBackground(box(f));
+                      if (f) title.setText(name);
+                  });
+                  tile.setOnClickListener(v -> open(start));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(112), dp(64));
+                  lp.setMargins(dp(6), dp(4), dp(6), dp(4));
+                  dock.addView(tile, lp);
+              }
+
+              private TextView pill(String label, View.OnClickListener click) {
+                  TextView t = text(13, Color.WHITE);
+                  t.setText(label);
+                  t.setPadding(dp(18), dp(9), dp(18), dp(9));
+                  t.setFocusable(true);
+                  t.setClickable(true);
+                  t.setBackground(box(false));
+                  t.setOnFocusChangeListener((v, f) -> v.setBackground(box(f)));
+                  t.setOnClickListener(click);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                  lp.setMargins(dp(5), dp(14), dp(5), 0);
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
+              private void open(Intent i) {
+                  try { startActivity(i); }
+                  catch (Exception e) { Toast.makeText(this, "باز نشد", Toast.LENGTH_SHORT).show(); }
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private TextView text(int size, int color) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private GradientDrawable shape(int color, int radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radius));
+                  return g;
+              }
+
+              private GradientDrawable box(boolean focused) {
+                  GradientDrawable g = shape(focused ? 0xFF2A2A2E : 0xFF16161A, 12);
+                  if (focused) g.setStroke(dp(2), Color.WHITE);
+                  return g;
+              }
+
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+          }
+          X
+      - name: Build
+        run: gradle :app:assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk aqa-launcher.apk
+          gh release create "v${{ github.run_number }}" aqa-launcher.apk -R "$GITHUB_REPOSITORY" --title "Aqa Launcher ${{ github.run_number }}" --notes "APK"
