@@ -12,6 +12,9 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
+      - name: Keep the same signing key
+        uses: actions/cache@v4
+        with: { path: key.jks, key: aqa-signing-key }
       - name: Create project
         run: |
           mkdir -p app/src/main/java/ir/aqa/launcher app/src/main/res/xml app/src/main/res/values
@@ -25,9 +28,12 @@ jobs:
           android {
               namespace 'ir.aqa.launcher'
               compileSdk 34
-              defaultConfig { applicationId 'ir.aqa.launcher'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              defaultConfig { applicationId 'ir.aqa.launcher'; minSdk 26; targetSdk 34; versionCode VERSIONCODE; versionName '2.0' }
+              signingConfigs { fixed { storeFile rootProject.file('key.jks'); storePassword 'android'; keyAlias 'aqa'; keyPassword 'android' } }
+              buildTypes { debug { signingConfig signingConfigs.fixed } }
           }
           X
+          sed -i "s/VERSIONCODE/$GITHUB_RUN_NUMBER/" app/build.gradle
           cat > app/src/main/res/values/strings.xml <<'X'
           <resources><string name="app_name">Aqa Launcher</string></resources>
           X
@@ -35,13 +41,16 @@ jobs:
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:notificationTimeout="100" />
+              android:notificationTimeout="0"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true" />
           X
           cat > app/src/main/AndroidManifest.xml <<'X'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-feature android:name="android.software.leanback" android:required="false" />
             <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
             <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
             <queries>
               <intent><action android:name="android.media.tv.TvInputService" /></intent>
               <intent><action android:name="android.intent.action.MAIN" />
@@ -73,17 +82,50 @@ jobs:
 
           import android.accessibilityservice.AccessibilityService;
           import android.content.Intent;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.KeyEvent;
           import android.view.accessibility.AccessibilityEvent;
 
           public class HomeKey extends AccessibilityService {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private boolean stockOnTop;
+
+              private final Runnable back = () -> {
+                  if (stockOnTop) show();
+              };
+
+              // Catch the Home button before the TV sees it (not every TV passes it on)
+              @Override protected boolean onKeyEvent(KeyEvent e) {
+                  if (e.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
+                  if (e.getAction() == KeyEvent.ACTION_UP) show();
+                  return true;
+              }
+
+              // Fallback: the stock home screen came up anyway. Android can hold back a start
+              // for about five seconds after Home, so try again while it is still on top.
               @Override public void onAccessibilityEvent(AccessibilityEvent e) {
                   String p = String.valueOf(e.getPackageName());
-                  if (p.equals("com.google.android.tvlauncher")
+                  boolean stock = p.equals("com.google.android.tvlauncher")
                           || p.equals("com.google.android.apps.tv.launcherx")
-                          || p.equals("com.google.android.leanbacklauncher")) {
-                      startActivity(new Intent(this, Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                          || p.equals("com.google.android.leanbacklauncher");
+                  if (!stock && !String.valueOf(e.getClassName()).endsWith("Activity")
+                          && !p.equals(getPackageName())) return;
+                  stockOnTop = stock;
+                  handler.removeCallbacks(back);
+                  if (stock) {
+                      show();
+                      handler.postDelayed(back, 600);
+                      handler.postDelayed(back, 2000);
+                      handler.postDelayed(back, 5500);
                   }
               }
+
+              private void show() {
+                  startActivity(new Intent(this, Main.class).addFlags(
+                          Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+              }
+
               @Override public void onInterrupt() { }
           }
           X
@@ -93,10 +135,11 @@ jobs:
           import android.app.*;
           import android.content.*;
           import android.content.pm.*;
-          import android.graphics.Color;
+          import android.graphics.*;
           import android.graphics.drawable.*;
           import android.icu.util.ULocale;
           import android.media.tv.*;
+          import android.net.Uri;
           import android.os.*;
           import android.provider.Settings;
           import android.view.*;
@@ -104,6 +147,7 @@ jobs:
           import java.io.*;
           import java.net.*;
           import java.util.*;
+          import java.util.regex.*;
           import org.json.JSONObject;
 
           public class Main extends Activity {
@@ -112,59 +156,82 @@ jobs:
               static final String LAT = "36.30";
               static final String LON = "59.61";
               static final String[] NAMES = {"حسین", "آنیسا", "جواد", "مریم"};
-              static final String[] FIRST = {"com.netflix.ninja", "com.google.android.youtube.tv",
-                      "com.plexapp.android", "org.videolan.vlc", "com.android.vending"};
+              static final int[] COLORS = {0xFF3D7BFF, 0xFFE0508A, 0xFF22B583, 0xFFF0A030};
+              static final String FIRST = "com.netflix.ninja,com.google.android.youtube.tv,"
+                      + "com.plexapp.android,org.videolan.vlc,com.android.vending";
 
-              private TextView weather, jalali, gregorian, stats, title;
+              private Typeface regular, bold;
+              private TextView weather, jalali, gregorian, stats, title, hint;
               private LinearLayout dock;
+              private HorizontalScrollView scroll;
+              private Backdrop backdrop;
+              private SharedPreferences prefs;
+              private View moving;
+              private String last = "";
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  regular = Typeface.createFromAsset(getAssets(), "Shabnam.ttf");
+                  bold = Typeface.createFromAsset(getAssets(), "Shabnam-Bold.ttf");
+                  prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+                  backdrop = new Backdrop();
+
                   LinearLayout root = column();
-                  root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                          new int[]{0xFF000000, 0xFF0C0C10, 0xFF000000}));
-                  root.setPadding(dp(40), dp(24), dp(40), dp(32));
+                  root.setBackground(backdrop);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+                  root.setPadding(dp(32), dp(24), dp(32), dp(18));
+                  root.setClipChildren(false);
 
                   LinearLayout head = new LinearLayout(this);
                   LinearLayout info = column();
-                  weather = text(12, Color.GRAY);
+                  weather = text("", 12, 0xFFB0B0BC, false);
                   info.addView(weather);
-
                   LinearLayout time = new LinearLayout(this);
                   time.setGravity(Gravity.CENTER_VERTICAL);
                   TextClock clock = new TextClock(this);
-                  clock.setFormat12Hour("h:mm a");
+                  clock.setFormat12Hour("h:mm");
                   clock.setFormat24Hour("H:mm");
-                  clock.setTextSize(36);
+                  clock.setTypeface(bold);
+                  clock.setTextSize(42);
                   clock.setTextColor(Color.WHITE);
                   time.addView(clock);
+                  View line = new View(this);
+                  line.setBackgroundColor(0x33FFFFFF);
+                  LinearLayout.LayoutParams lineSize = new LinearLayout.LayoutParams(dp(1), dp(36));
+                  lineSize.setMargins(dp(14), 0, dp(14), 0);
+                  time.addView(line, lineSize);
                   LinearLayout dates = column();
-                  dates.setPadding(dp(16), 0, 0, 0);
-                  jalali = text(14, Color.LTGRAY);
-                  gregorian = text(10, Color.GRAY);
+                  jalali = text("", 15, Color.WHITE, true);
+                  gregorian = text("", 11, 0xFF8A8A96, false);
                   dates.addView(jalali);
                   dates.addView(gregorian);
                   time.addView(dates);
                   info.addView(time);
-
-                  stats = text(11, Color.GRAY);
+                  stats = text("", 10, 0xFF70707C, false);
                   info.addView(stats);
                   head.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-
-                  head.addView(pill("ورودی‌ها", v -> inputs()));
+                  head.addView(pill("⇥  ورودی‌ها", v -> inputs()));
+                  head.addView(pill("مخفی‌ها", v -> hiddenApps()));
                   head.addView(pill("Wi-Fi", v -> open(new Intent(Settings.ACTION_WIFI_SETTINGS))));
-                  head.addView(pill("تنظیمات", v -> open(new Intent(Settings.ACTION_SETTINGS))));
+                  head.addView(pill("⚙  تنظیمات", v -> open(new Intent(Settings.ACTION_SETTINGS))));
                   root.addView(head);
 
                   root.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
-                  title = text(30, Color.WHITE);
-                  title.setPadding(dp(8), 0, 0, dp(12));
+                  title = text("", 30, Color.WHITE, true);
+                  title.setPadding(dp(14), 0, 0, 0);
                   root.addView(title);
+                  hint = text("", 11, 0xFF8A8A96, false);
+                  hint.setPadding(dp(14), 0, 0, dp(8));
+                  root.addView(hint);
 
                   dock = new LinearLayout(this);
-                  dock.setPadding(dp(8), dp(8), dp(8), dp(8));
-                  HorizontalScrollView scroll = new HorizontalScrollView(this);
-                  scroll.setBackground(shape(0xFF111114, 18));
+                  dock.setPadding(dp(14), dp(14), dp(14), dp(14));
+                  dock.setClipChildren(false);
+                  dock.setClipToPadding(false);
+                  scroll = new HorizontalScrollView(this);
+                  scroll.setBackground(glass(0x14FFFFFF, 0x08FFFFFF, 24, 0x1FFFFFFF));
+                  scroll.setHorizontalScrollBarEnabled(false);
+                  scroll.setClipChildren(false);
                   scroll.addView(dock);
                   root.addView(scroll, new LinearLayout.LayoutParams(-2, -2));
                   setContentView(root);
@@ -172,11 +239,11 @@ jobs:
 
               @Override protected void onResume() {
                   super.onResume();
+                  moving = null;
                   Date now = new Date();
-                  jalali.setText(new android.icu.text.SimpleDateFormat("d MMMM y",
+                  jalali.setText(new android.icu.text.SimpleDateFormat("EEEE d MMMM y",
                           new ULocale("fa_IR@calendar=persian")).format(now));
-                  gregorian.setText(new java.text.SimpleDateFormat("EEEE d MMMM", Locale.US)
-                          .format(now).toUpperCase(Locale.US));
+                  gregorian.setText(new java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).format(now));
                   ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
                   ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(m);
                   double free = new StatFs(getFilesDir().getPath()).getAvailableBytes() / 1e9;
@@ -187,6 +254,295 @@ jobs:
               }
 
               @Override public void onBackPressed() { }
+
+              // While an app is being moved, the arrows carry it and OK or Back drops it
+              @Override public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (moving == null) return super.dispatchKeyEvent(e);
+                  if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
+                  int k = e.getKeyCode();
+                  if (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                      View tile = moving;
+                      int to = dock.indexOfChild(tile) + (k == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                      if (to >= 0 && to < dock.getChildCount()) {
+                          dock.removeView(tile);
+                          dock.addView(tile, to);
+                          tile.requestFocus();
+                          tile.post(() -> scroll.requestChildRectangleOnScreen(dock,
+                                  new Rect(tile.getLeft(), tile.getTop(), tile.getRight(), tile.getBottom()), false));
+                      }
+                  } else if (e.getRepeatCount() == 0 && (k == KeyEvent.KEYCODE_DPAD_CENTER
+                          || k == KeyEvent.KEYCODE_ENTER || k == KeyEvent.KEYCODE_BACK)) {
+                      List<String> order = new ArrayList<>();
+                      for (int i = 0; i < dock.getChildCount(); i++) order.add((String) dock.getChildAt(i).getTag());
+                      prefs.edit().putString("order", String.join(",", order)).apply();
+                      moving = null;
+                      hint.setText("برای گزینه‌ها دکمه OK را نگه دار");
+                  }
+                  return true;
+              }
+
+              private Map<String, ResolveInfo> installed() {
+                  PackageManager pm = getPackageManager();
+                  Map<String, ResolveInfo> apps = new LinkedHashMap<>();
+                  for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+                      Intent q = new Intent(Intent.ACTION_MAIN).addCategory(cat);
+                      for (ResolveInfo r : pm.queryIntentActivities(q, 0)) {
+                          String p = r.activityInfo.packageName;
+                          if (!p.equals(getPackageName()) && !apps.containsKey(p)) apps.put(p, r);
+                      }
+                  }
+                  return apps;
+              }
+
+              private Set<String> hidden() {
+                  return new HashSet<>(prefs.getStringSet("hidden", new HashSet<>()));
+              }
+
+              private void load() {
+                  String keep = last;
+                  dock.removeAllViews();
+                  Map<String, ResolveInfo> apps = installed();
+                  for (String p : hidden()) apps.remove(p);
+                  for (String p : prefs.getString("order", FIRST).split(",")) {
+                      ResolveInfo r = apps.remove(p);
+                      if (r != null) add(r);
+                  }
+                  for (ResolveInfo r : apps.values()) add(r);
+                  hint.setText("برای گزینه‌ها دکمه OK را نگه دار");
+                  View focus = dock.findViewWithTag(keep);
+                  if (focus == null) focus = dock.getChildAt(0);
+                  if (focus != null) focus.requestFocus();
+              }
+
+              private void add(ResolveInfo r) {
+                  PackageManager pm = getPackageManager();
+                  String pkg = r.activityInfo.packageName;
+                  CharSequence name = r.loadLabel(pm);
+                  Drawable banner = r.activityInfo.loadBanner(pm);
+                  Drawable art = banner != null ? banner : r.loadIcon(pm);
+                  int tint = average(art);
+                  Intent start = new Intent(Intent.ACTION_MAIN)
+                          .setClassName(pkg, r.activityInfo.name)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+                  FrameLayout tile = new FrameLayout(this);
+                  tile.setTag(pkg);
+                  tile.setFocusable(true);
+                  tile.setClickable(true);
+                  tile.setContentDescription(name);
+                  tile.setBackground(glass(0xFF22222A, 0xFF121217, 14, 0x22FFFFFF));
+                  tile.setClipToOutline(true);
+                  ImageView img = new ImageView(this);
+                  img.setImageDrawable(art);
+                  img.setScaleType(banner != null ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
+                  if (banner == null) img.setPadding(dp(10), dp(10), dp(10), dp(10));
+                  tile.addView(img, new FrameLayout.LayoutParams(-1, -1));
+
+                  tile.setOnFocusChangeListener((v, f) -> {
+                      lift(v, f, 1.14f);
+                      v.setForeground(f ? glass(0, 0, 14, 0xFFFFFFFF) : null);
+                      if (f) {
+                          last = pkg;
+                          title.setText(name);
+                          backdrop.tint(tint);
+                      }
+                  });
+                  tile.setOnClickListener(v -> open(start));
+                  tile.setOnLongClickListener(v -> {
+                      appMenu(v, r, name);
+                      return true;
+                  });
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(128), dp(72));
+                  lp.setMargins(dp(8), 0, dp(8), 0);
+                  dock.addView(tile, lp);
+              }
+
+              private void appMenu(View tile, ResolveInfo r, CharSequence name) {
+                  String pkg = r.activityInfo.packageName;
+                  boolean system = (r.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                  LinearLayout list = column();
+                  Dialog d = panel(name, list);
+                  list.addView(row("⇄  جابه‌جا کردن", v -> {
+                      d.dismiss();
+                      moving = tile;
+                      tile.requestFocus();
+                      hint.setText("با چپ و راست جابه‌جا کن، بعد OK را بزن");
+                  }));
+                  list.addView(row("⊘  مخفی کردن", v -> {
+                      d.dismiss();
+                      Set<String> h = hidden();
+                      h.add(pkg);
+                      prefs.edit().putStringSet("hidden", h).apply();
+                      load();
+                  }));
+                  if (!system) list.addView(row("✕  حذف برنامه", v -> {
+                      d.dismiss();
+                      open(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg)));
+                  }));
+                  list.addView(row(system ? "ⓘ  اطلاعات / غیرفعال کردن" : "ⓘ  اطلاعات برنامه", v -> {
+                      d.dismiss();
+                      open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
+                  }));
+                  d.show();
+              }
+
+              private void hiddenApps() {
+                  Map<String, ResolveInfo> apps = installed();
+                  LinearLayout list = column();
+                  Dialog d = panel("برنامه‌های مخفی", list);
+                  for (String p : hidden()) {
+                      ResolveInfo r = apps.get(p);
+                      if (r == null) continue;
+                      list.addView(row("＋  " + r.loadLabel(getPackageManager()), v -> {
+                          d.dismiss();
+                          Set<String> h = hidden();
+                          h.remove(p);
+                          prefs.edit().putStringSet("hidden", h).apply();
+                          load();
+                      }));
+                  }
+                  if (list.getChildCount() == 0) list.addView(row("چیزی مخفی نشده", v -> d.dismiss()));
+                  d.show();
+              }
+
+              private void inputs() {
+                  TvInputManager tv = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
+                  List<TvInputInfo> ports = new ArrayList<>();
+                  if (tv != null) {
+                      for (TvInputInfo i : tv.getTvInputList()) {
+                          if (i.getType() == TvInputInfo.TYPE_HDMI && i.getParentId() == null) ports.add(i);
+                      }
+                  }
+                  if (ports.isEmpty()) {
+                      Toast.makeText(this, "HDMI پیدا نشد", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  Collections.sort(ports, (x, y) -> String.valueOf(x.loadLabel(this))
+                          .compareTo(String.valueOf(y.loadLabel(this))));
+
+                  LinearLayout cards = new LinearLayout(this);
+                  cards.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  cards.setGravity(Gravity.CENTER);
+                  cards.setClipChildren(false);
+                  cards.setPadding(dp(8), dp(14), dp(8), dp(14));
+                  Dialog d = panel("کی بازی می‌کنه؟", cards);
+                  for (int n = 0; n < ports.size(); n++) {
+                      TvInputInfo port = ports.get(n);
+                      String system = String.valueOf(port.loadLabel(this));
+                      Matcher number = Pattern.compile("HDMI\\s*([1-4])", Pattern.CASE_INSENSITIVE).matcher(system);
+                      int slot = number.find() ? number.group(1).charAt(0) - '1' : n % NAMES.length;
+                      int who = prefs.getInt("who:" + port.getId(), slot);
+                      String name = NAMES[who];
+                      int color = COLORS[who];
+                      int state = TvInputManager.INPUT_STATE_DISCONNECTED;
+                      try { state = tv.getInputState(port.getId()); }
+                      catch (Exception ignored) { }
+                      boolean on = state == TvInputManager.INPUT_STATE_CONNECTED;
+
+                      LinearLayout card = column();
+                      card.setGravity(Gravity.CENTER);
+                      card.setFocusable(true);
+                      card.setClickable(true);
+                      card.setBackground(glass((color & 0x00FFFFFF) | 0x66000000, 0xFF101015, 20, 0x22FFFFFF));
+                      TextView face = text(name.substring(0, 1), 28, Color.WHITE, true);
+                      face.setGravity(Gravity.CENTER);
+                      face.setBackground(glass(color, (color & 0x00FFFFFF) | 0x99000000, 36, 0x44FFFFFF));
+                      card.addView(face, new LinearLayout.LayoutParams(dp(72), dp(72)));
+                      card.addView(center(text(name, 20, Color.WHITE, true)));
+                      card.addView(center(text(system, 11, 0xFFA0A0AC, false)));
+                      card.addView(center(text(on ? "● روشن" : state == TvInputManager.INPUT_STATE_CONNECTED_STANDBY
+                              ? "● آماده‌به‌کار" : "○ وصل نیست", 11, on ? 0xFF4ADE80 : 0xFF80808C, false)));
+                      card.setOnFocusChangeListener((v, f) -> {
+                          lift(v, f, 1.08f);
+                          v.setForeground(f ? glass(0, 0, 20, 0xFFFFFFFF) : null);
+                      });
+                      card.setOnClickListener(v -> {
+                          d.dismiss();
+                          open(new Intent(Intent.ACTION_VIEW,
+                                  TvContract.buildChannelUriForPassthroughInput(port.getId())));
+                      });
+                      card.setOnLongClickListener(v -> {
+                          d.dismiss();
+                          rename(port.getId());
+                          return true;
+                      });
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(150), dp(200));
+                      lp.setMargins(dp(10), 0, dp(10), 0);
+                      cards.addView(card, lp);
+                  }
+                  d.show();
+                  cards.getChildAt(0).requestFocus();
+              }
+
+              private void rename(String id) {
+                  LinearLayout list = column();
+                  Dialog d = panel("این ورودی مال کیه؟", list);
+                  for (int k = 0; k < NAMES.length; k++) {
+                      int who = k;
+                      list.addView(row(NAMES[k], v -> {
+                          d.dismiss();
+                          prefs.edit().putInt("who:" + id, who).apply();
+                          inputs();
+                      }));
+                  }
+                  d.show();
+              }
+
+              private Dialog panel(CharSequence heading, LinearLayout content) {
+                  Dialog d = new Dialog(this);
+                  d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  LinearLayout box = column();
+                  box.setPadding(dp(20), dp(16), dp(20), dp(16));
+                  box.setBackground(glass(0xFA1A1A22, 0xFA0C0C10, 26, 0x2AFFFFFF));
+                  box.setClipChildren(false);
+                  box.addView(center(text(heading, 18, Color.WHITE, true)));
+                  box.addView(content);
+                  ScrollView s = new ScrollView(this);
+                  s.addView(box);
+                  d.setContentView(s);
+                  d.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                  d.getWindow().setDimAmount(0.85f);
+                  return d;
+              }
+
+              private TextView row(String label, View.OnClickListener click) {
+                  TextView t = center(text(label, 15, Color.WHITE, false));
+                  t.setPadding(dp(28), dp(9), dp(28), dp(9));
+                  t.setMinWidth(dp(280));
+                  button(t, click);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.setMargins(0, dp(6), 0, 0);
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
+              private TextView pill(String label, View.OnClickListener click) {
+                  TextView t = text(label, 13, Color.WHITE, false);
+                  t.setPadding(dp(14), dp(7), dp(14), dp(7));
+                  button(t, click);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                  lp.setMargins(dp(4), dp(12), dp(4), 0);
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
+              private void button(TextView t, View.OnClickListener click) {
+                  t.setFocusable(true);
+                  t.setClickable(true);
+                  t.setBackground(glass(0x1CFFFFFF, 0x0CFFFFFF, 30, 0x22FFFFFF));
+                  t.setOnFocusChangeListener((v, f) -> {
+                      ((TextView) v).setTextColor(f ? Color.BLACK : Color.WHITE);
+                      v.setBackground(f ? glass(0xFFFFFFFF, 0xFFDADAE2, 30, 0xFFFFFFFF)
+                              : glass(0x1CFFFFFF, 0x0CFFFFFF, 30, 0x22FFFFFF));
+                      lift(v, f, 1.05f);
+                  });
+                  t.setOnClickListener(click);
+              }
+
+              private void lift(View v, boolean up, float scale) {
+                  v.animate().scaleX(up ? scale : 1f).scaleY(up ? scale : 1f).setDuration(140);
+                  v.setElevation(up ? dp(12) : 0);
+              }
 
               private void forecast() {
                   new Thread(() -> {
@@ -211,98 +567,6 @@ jobs:
                   }).start();
               }
 
-              private void inputs() {
-                  TvInputManager tv = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
-                  List<String> ids = new ArrayList<>();
-                  if (tv != null) {
-                      for (TvInputInfo i : tv.getTvInputList()) {
-                          if (i.getType() == TvInputInfo.TYPE_HDMI && i.getParentId() == null) ids.add(i.getId());
-                      }
-                  }
-                  Collections.sort(ids);
-                  if (ids.isEmpty()) {
-                      Toast.makeText(this, "HDMI پیدا نشد", Toast.LENGTH_LONG).show();
-                      return;
-                  }
-                  SharedPreferences prefs = getSharedPreferences("inputs", MODE_PRIVATE);
-                  String[] labels = new String[ids.size()];
-                  for (int n = 0; n < labels.length; n++) {
-                      labels[n] = prefs.getString(ids.get(n), n < NAMES.length ? NAMES[n] : "HDMI " + (n + 1));
-                  }
-                  AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                          .setTitle("ورودی‌ها (برای تغییر اسم OK را نگه دار)")
-                          .setItems(labels, (x, n) -> open(new Intent(Intent.ACTION_VIEW,
-                                  TvContract.buildChannelUriForPassthroughInput(ids.get(n)))))
-                          .show();
-                  d.getListView().setOnItemLongClickListener((list, v, n, row) -> {
-                      d.dismiss();
-                      new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                              .setItems(NAMES, (x, k) -> {
-                                  prefs.edit().putString(ids.get(n), NAMES[k]).apply();
-                                  inputs();
-                              }).show();
-                      return true;
-                  });
-              }
-
-              private void load() {
-                  dock.removeAllViews();
-                  PackageManager pm = getPackageManager();
-                  Map<String, ResolveInfo> apps = new LinkedHashMap<>();
-                  for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
-                      Intent q = new Intent(Intent.ACTION_MAIN).addCategory(cat);
-                      for (ResolveInfo r : pm.queryIntentActivities(q, 0)) {
-                          String p = r.activityInfo.packageName;
-                          if (!p.equals(getPackageName()) && !apps.containsKey(p)) apps.put(p, r);
-                      }
-                  }
-                  for (String p : FIRST) {
-                      ResolveInfo r = apps.remove(p);
-                      if (r != null) add(pm, r);
-                  }
-                  for (ResolveInfo r : apps.values()) add(pm, r);
-                  if (dock.getChildCount() > 0) dock.getChildAt(0).requestFocus();
-              }
-
-              private void add(PackageManager pm, ResolveInfo r) {
-                  Drawable art = r.activityInfo.loadBanner(pm);
-                  if (art == null) art = r.loadIcon(pm);
-                  CharSequence name = r.loadLabel(pm);
-                  Intent start = new Intent(Intent.ACTION_MAIN)
-                          .setClassName(r.activityInfo.packageName, r.activityInfo.name)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  ImageView tile = new ImageView(this);
-                  tile.setImageDrawable(art);
-                  tile.setPadding(dp(4), dp(4), dp(4), dp(4));
-                  tile.setFocusable(true);
-                  tile.setClickable(true);
-                  tile.setContentDescription(name);
-                  tile.setBackground(box(false));
-                  tile.setOnFocusChangeListener((v, f) -> {
-                      v.setBackground(box(f));
-                      if (f) title.setText(name);
-                  });
-                  tile.setOnClickListener(v -> open(start));
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(112), dp(64));
-                  lp.setMargins(dp(6), dp(4), dp(6), dp(4));
-                  dock.addView(tile, lp);
-              }
-
-              private TextView pill(String label, View.OnClickListener click) {
-                  TextView t = text(13, Color.WHITE);
-                  t.setText(label);
-                  t.setPadding(dp(18), dp(9), dp(18), dp(9));
-                  t.setFocusable(true);
-                  t.setClickable(true);
-                  t.setBackground(box(false));
-                  t.setOnFocusChangeListener((v, f) -> v.setBackground(box(f)));
-                  t.setOnClickListener(click);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-                  lp.setMargins(dp(5), dp(14), dp(5), 0);
-                  t.setLayoutParams(lp);
-                  return t;
-              }
-
               private void open(Intent i) {
                   try { startActivity(i); }
                   catch (Exception e) { Toast.makeText(this, "باز نشد", Toast.LENGTH_SHORT).show(); }
@@ -314,29 +578,95 @@ jobs:
                   return l;
               }
 
-              private TextView text(int size, int color) {
+              private TextView text(CharSequence value, int size, int color, boolean heavy) {
                   TextView t = new TextView(this);
+                  t.setText(value);
                   t.setTextSize(size);
                   t.setTextColor(color);
+                  t.setTypeface(heavy ? bold : regular);
                   return t;
               }
 
-              private GradientDrawable shape(int color, int radius) {
-                  GradientDrawable g = new GradientDrawable();
-                  g.setColor(color);
+              private TextView center(TextView t) {
+                  t.setGravity(Gravity.CENTER);
+                  return t;
+              }
+
+              private GradientDrawable glass(int top, int bottom, int radius, int edge) {
+                  GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                          new int[]{top, bottom});
                   g.setCornerRadius(dp(radius));
+                  g.setStroke(edge == 0xFFFFFFFF ? dp(2) : dp(1), edge);
                   return g;
               }
 
-              private GradientDrawable box(boolean focused) {
-                  GradientDrawable g = shape(focused ? 0xFF2A2A2E : 0xFF16161A, 12);
-                  if (focused) g.setStroke(dp(2), Color.WHITE);
-                  return g;
+              private int average(Drawable d) {
+                  Bitmap small = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+                  Rect old = d.copyBounds();
+                  d.setBounds(0, 0, 8, 8);
+                  d.draw(new Canvas(small));
+                  d.setBounds(old);
+                  long r = 0, g = 0, b = 0, n = 0;
+                  for (int x = 0; x < 8; x++) {
+                      for (int y = 0; y < 8; y++) {
+                          int c = small.getPixel(x, y);
+                          int max = Math.max(Color.red(c), Math.max(Color.green(c), Color.blue(c)));
+                          int min = Math.min(Color.red(c), Math.min(Color.green(c), Color.blue(c)));
+                          int weight = 1 + max - min;
+                          r += (long) Color.red(c) * weight;
+                          g += (long) Color.green(c) * weight;
+                          b += (long) Color.blue(c) * weight;
+                          n += weight;
+                      }
+                  }
+                  return Color.rgb((int) (r / n), (int) (g / n), (int) (b / n));
               }
 
               private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              // Black background with a soft glow in the focused app's colour and a fine dot texture
+              private class Backdrop extends Drawable {
+                  private final Paint glow = new Paint();
+                  private final Paint dots = new Paint();
+                  private int color = 0xFF303048;
+
+                  Backdrop() {
+                      int step = dp(6);
+                      Bitmap cell = Bitmap.createBitmap(step, step, Bitmap.Config.ARGB_8888);
+                      cell.setPixel(0, 0, 0x16FFFFFF);
+                      dots.setShader(new BitmapShader(cell, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+                      glow.setDither(true);
+                  }
+
+                  void tint(int c) {
+                      color = c;
+                      invalidateSelf();
+                  }
+
+                  @Override public void draw(Canvas canvas) {
+                      float w = getBounds().width(), h = getBounds().height();
+                      canvas.drawColor(Color.BLACK);
+                      glow.setShader(new RadialGradient(w * 0.25f, h * 0.7f, w * 0.55f,
+                              (color & 0x00FFFFFF) | 0x55000000, 0, Shader.TileMode.CLAMP));
+                      canvas.drawRect(getBounds(), glow);
+                      glow.setShader(new RadialGradient(w * 0.9f, 0, w * 0.45f,
+                              0x263A3A70, 0, Shader.TileMode.CLAMP));
+                      canvas.drawRect(getBounds(), glow);
+                      canvas.drawRect(getBounds(), dots);
+                  }
+
+                  @Override public void setAlpha(int alpha) { }
+                  @Override public void setColorFilter(ColorFilter f) { }
+                  @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+              }
           }
           X
+      - name: Add Shabnam font and key
+        run: |
+          curl -sSfL -o font.zip https://github.com/rastikerdar/shabnam-font/releases/download/v5.0.1/shabnam-font-v5.0.1.zip
+          mkdir -p app/src/main/assets
+          unzip -j font.zip Shabnam.ttf Shabnam-Bold.ttf -d app/src/main/assets
+          test -f key.jks || keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias aqa -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Aqa
       - name: Build
         run: gradle :app:assembleDebug
       - name: Publish APK
